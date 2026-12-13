@@ -17,16 +17,18 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install Android SDK & NDK components
         run: |
@@ -548,369 +550,176 @@ jobs:
           }
 
           impl PlaybackQueue {
-              pub fn current_id(&self) -> Option<&str> {
-                  self.ids.get(self.current_index).map(|s| s.as_str())
+              pub fn current(&self) -> Option<&str> {
+                  self.ids.get(self.current_index).map(String::as_str)
               }
 
-              pub fn move_next(&mut self, auto_advance: bool) -> Option<String> {
+              pub fn next_index(&self) -> Option<usize> {
                   if self.ids.is_empty() {
                       return None;
                   }
-                  if auto_advance && self.repeat == RepeatMode::One {
-                      return self.ids.get(self.current_index).cloned();
-                  }
                   if self.current_index + 1 < self.ids.len() {
-                      self.current_index += 1;
-                      return self.ids.get(self.current_index).cloned();
+                      Some(self.current_index + 1)
+                  } else if self.repeat == RepeatMode::All {
+                      Some(0)
+                  } else if self.repeat == RepeatMode::One {
+                      Some(self.current_index)
+                  } else {
+                      None
                   }
-                  if self.repeat == RepeatMode::All {
-                      self.current_index = 0;
-                      return self.ids.get(0).cloned();
-                  }
-                  None
               }
 
-              pub fn move_prev(&mut self) -> Option<String> {
+              pub fn previous_index(&self) -> Option<usize> {
                   if self.ids.is_empty() {
                       return None;
                   }
                   if self.current_index > 0 {
-                      self.current_index -= 1;
-                      return self.ids.get(self.current_index).cloned();
+                      Some(self.current_index - 1)
+                  } else if self.repeat == RepeatMode::All {
+                      Some(self.ids.len() - 1)
+                  } else {
+                      None
                   }
-                  if self.repeat == RepeatMode::All {
-                      self.current_index = self.ids.len() - 1;
-                      return self.ids.get(self.current_index).cloned();
-                  }
-                  None
-              }
-
-              pub fn toggle_shuffle(&mut self) {
-                  self.shuffle = !self.shuffle;
-                  if !self.shuffle || self.ids.len() <= 2 {
-                      return;
-                  }
-                  let current = self.ids.remove(self.current_index);
-                  let len = self.ids.len();
-                  for i in (1..len).rev() {
-                      let j = (i * 1103515245 + 12345) % (i + 1);
-                      self.ids.swap(i, j);
-                  }
-                  self.ids.insert(0, current);
-                  self.current_index = 0;
               }
           }
 
           #[derive(Debug, Clone, Serialize, Deserialize)]
-          pub struct ActiveSession {
+          pub struct PlayerState {
+              pub uri: String,
+              pub position_ms: u64,
+              pub duration_ms: u64,
+              pub is_playing: bool,
+              pub speed: f32,
               pub engine: EngineKind,
-              pub decoder_mode: DecoderMode,
+              pub decoder: DecoderMode,
               pub aspect_ratio: AspectRatioMode,
-              pub normal_speed: f32,
-              pub temp_speed_active: bool,
-              pub muted: bool,
-              pub night_mode: bool,
-              pub mirror: bool,
-              pub zoom_scale: f32,
+              pub repeat: RepeatMode,
+              pub shuffle: bool,
               pub locked: bool,
-              pub ab_repeat: AbRepeatState,
-              pub queue: PlaybackQueue,
-          }
-
-          impl Default for ActiveSession {
-              fn default() -> Self {
-                  Self {
-                      engine: EngineKind::Media3ExoPlayer,
-                      decoder_mode: DecoderMode::Auto,
-                      aspect_ratio: AspectRatioMode::BestFit,
-                      normal_speed: 1.0,
-                      temp_speed_active: false,
-                      muted: false,
-                      night_mode: false,
-                      mirror: false,
-                      zoom_scale: 1.0,
-                      locked: false,
-                      ab_repeat: AbRepeatState {
-                          point_a_ms: None,
-                          point_b_ms: None,
-                      },
-                      queue: PlaybackQueue::default(),
-                  }
-              }
+              pub muted: bool,
+              pub zoom: f32,
+              pub brightness: f32,
+              pub volume: f32,
+              pub sleep_remaining_ms: u64,
           }
           EOF
 
           cat <<'EOF' > src/gestures/mod.rs
           use serde::{Deserialize, Serialize};
 
-          use crate::settings::ControlSide;
-
-          #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-          enum DragMode {
-              None,
-              Pending,
-              HorizontalSeek,
-              VerticalBrightness,
-              VerticalVolume,
-              Pinch,
-              LongPress,
-          }
-
-          #[derive(Debug, Clone, Serialize, Deserialize)]
-          #[serde(tag = "type")]
-          pub enum GestureResult {
+          #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+          pub enum GestureAction {
               None,
               ToggleControls,
-              DoubleTapSeek { delta_ms: i64, accumulated_ms: i64 },
               DoubleTapPlayPause,
-              HorizontalSeekPreview { target_ms: u64, delta_ms: i64 },
-              HorizontalSeekCommit { target_ms: u64 },
-              BrightnessDelta { delta_fraction: f32 },
-              VolumeDelta { delta_fraction: f32 },
-              PinchZoom { scale_factor: f32 },
-              LongPressSpeedStart { temp_speed: f32 },
-              LongPressSpeedEnd { restore_speed: f32 },
+              DoubleTapSeekForward,
+              DoubleTapSeekBackward,
+              HorizontalSeek,
+              Brightness,
+              Volume,
+              PinchZoom,
+              LongPressSpeed,
               LockedTap,
           }
 
-          pub struct GestureEngine {
-              mode: DragMode,
-              down_x: f32,
-              down_y: f32,
-              last_x: f32,
-              last_y: f32,
-              down_time_ms: u64,
-              last_tap_time_ms: u64,
-              last_tap_x: f32,
-              accumulated_seek_ms: i64,
-              start_position_ms: u64,
-              duration_ms: u64,
-              pinch_start_dist: f32,
-              base_zoom: f32,
-              pub locked: bool,
-              pub seek_interval_sec: u64,
-              pub brightness_side: ControlSide,
-              pub volume_side: ControlSide,
-              pub long_press_speed: f32,
-              pub normal_speed: f32,
+          #[derive(Debug, Clone, Serialize, Deserialize)]
+          pub struct GestureConfig {
+              pub seek_interval_ms: u64,
+              pub double_tap_window_ms: u64,
+              pub long_press_ms: u64,
+              pub sensitivity: f32,
+              pub brightness_left: bool,
+              pub volume_right: bool,
           }
 
-          impl Default for GestureEngine {
+          impl Default for GestureConfig {
               fn default() -> Self {
                   Self {
-                      mode: DragMode::None,
-                      down_x: 0.0,
-                      down_y: 0.0,
-                      last_x: 0.0,
-                      last_y: 0.0,
-                      down_time_ms: 0,
-                      last_tap_time_ms: 0,
-                      last_tap_x: 0.0,
-                      accumulated_seek_ms: 0,
-                      start_position_ms: 0,
-                      duration_ms: 0,
-                      pinch_start_dist: 1.0,
-                      base_zoom: 1.0,
-                      locked: false,
-                      seek_interval_sec: 10,
-                      brightness_side: ControlSide::Left,
-                      volume_side: ControlSide::Right,
-                      long_press_speed: 2.0,
-                      normal_speed: 1.0,
+                      seek_interval_ms: 10_000,
+                      double_tap_window_ms: 280,
+                      long_press_ms: 450,
+                      sensitivity: 1.0,
+                      brightness_left: true,
+                      volume_right: true,
                   }
               }
           }
 
-          impl GestureEngine {
-              // action: 0=DOWN, 1=MOVE, 2=UP, 3=CANCEL, 5=POINTER_DOWN, 6=POINTER_UP, 99=LONG_PRESS_TIMER
-              #[allow(clippy::too_many_arguments)]
-              pub fn handle_touch(
-                  &mut self,
-                  action: i32,
-                  pointer_count: i32,
-                  x: f32,
-                  y: f32,
-                  p2_x: f32,
-                  p2_y: f32,
-                  width: f32,
-                  height: f32,
-                  now_ms: u64,
-                  current_pos_ms: u64,
-                  duration_ms: u64,
-                  current_zoom: f32,
-              ) -> GestureResult {
-                  if self.locked {
-                      return if action == 2 {
-                          GestureResult::LockedTap
-                      } else {
-                          GestureResult::None
-                      };
-                  }
+          #[derive(Debug, Clone, Serialize, Deserialize)]
+          pub struct TouchPoint {
+              pub x: f32,
+              pub y: f32,
+              pub time_ms: u64,
+          }
 
-                  let safe_w = width.max(1.0);
-                  let safe_h = height.max(1.0);
+          #[derive(Debug, Clone, Serialize, Deserialize)]
+          pub struct GestureResult {
+              pub action: GestureAction,
+              pub target_ms: Option<u64>,
+              pub delta: f32,
+          }
+          EOF
 
-                  if pointer_count >= 2 && (action == 5 || action == 1) {
-                      let dist = ((x - p2_x).powi(2) + (y - p2_y).powi(2)).sqrt().max(1.0);
-                      if self.mode != DragMode::Pinch {
-                          self.mode = DragMode::Pinch;
-                          self.pinch_start_dist = dist;
-                          self.base_zoom = current_zoom;
-                          return GestureResult::None;
-                      } else {
-                          let next_zoom = (self.base_zoom * (dist / self.pinch_start_dist)).clamp(0.5, 4.0);
-                          return GestureResult::PinchZoom {
-                              scale_factor: next_zoom,
-                          };
-                      }
-                  }
+          cat <<'EOF' > src/audio/mod.rs
+          use serde::{Deserialize, Serialize};
 
-                  match action {
-                      0 => {
-                          self.mode = DragMode::Pending;
-                          self.down_x = x;
-                          self.down_y = y;
-                          self.last_x = x;
-                          self.last_y = y;
-                          self.down_time_ms = now_ms;
-                          self.start_position_ms = current_pos_ms;
-                          self.duration_ms = duration_ms;
-                          GestureResult::None
-                      }
-                      99 => {
-                          if self.mode == DragMode::Pending {
-                              self.mode = DragMode::LongPress;
-                              return GestureResult::LongPressSpeedStart {
-                                  temp_speed: self.long_press_speed,
-                              };
-                          }
-                          GestureResult::None
-                      }
-                      1 => {
-                          let dx = x - self.down_x;
-                          let dy = y - self.down_y;
-                          let threshold = 24.0;
+          #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+          pub enum AudioOutput {
+              Stereo,
+              Left,
+              Right,
+              Mono,
+          }
 
-                          if self.mode == DragMode::Pending {
-                              if dx.abs() > threshold && dx.abs() > dy.abs() * 1.2 {
-                                  self.mode = DragMode::HorizontalSeek;
-                              } else if dy.abs() > threshold && dy.abs() > dx.abs() * 1.2 {
-                                  let is_left = self.down_x < safe_w * 0.5;
-                                  let side = if is_left {
-                                      ControlSide::Left
-                                  } else {
-                                      ControlSide::Right
-                                  };
-                                  if side == self.brightness_side {
-                                      self.mode = DragMode::VerticalBrightness;
-                                  } else {
-                                      self.mode = DragMode::VerticalVolume;
-                                  }
-                              }
-                          }
+          #[derive(Debug, Clone, Serialize, Deserialize)]
+          pub struct AudioSettings {
+              pub output: AudioOutput,
+              pub volume_boost: f32,
+              pub pitch_preservation: bool,
+              pub normalize_volume: bool,
+          }
 
-                          match self.mode {
-                              DragMode::HorizontalSeek => {
-                                  let delta_ms = ((dx / safe_w) * 90_000.0) as i64;
-                                  let target = (self.start_position_ms as i64 + delta_ms)
-                                      .clamp(0, self.duration_ms as i64) as u64;
-                                  self.last_x = x;
-                                  GestureResult::HorizontalSeekPreview {
-                                      target_ms: target,
-                                      delta_ms,
-                                  }
-                              }
-                              DragMode::VerticalBrightness => {
-                                  let step = (self.last_y - y) / (safe_h * 0.75);
-                                  self.last_y = y;
-                                  GestureResult::BrightnessDelta {
-                                      delta_fraction: step,
-                                  }
-                              }
-                              DragMode::VerticalVolume => {
-                                  let step = (self.last_y - y) / (safe_h * 0.75);
-                                  self.last_y = y;
-                                  GestureResult::VolumeDelta {
-                                      delta_fraction: step,
-                                  }
-                              }
-                              _ => GestureResult::None,
-                          }
-                      }
-                      2 | 3 => {
-                          let prev = self.mode;
-                          self.mode = DragMode::None;
-                          match prev {
-                              DragMode::LongPress => GestureResult::LongPressSpeedEnd {
-                                  restore_speed: self.normal_speed,
-                              },
-                              DragMode::HorizontalSeek => {
-                                  let dx = x - self.down_x;
-                                  let delta_ms = ((dx / safe_w) * 90_000.0) as i64;
-                                  let target = (self.start_position_ms as i64 + delta_ms)
-                                      .clamp(0, self.duration_ms as i64) as u64;
-                                  GestureResult::HorizontalSeekCommit { target_ms: target }
-                              }
-                              DragMode::Pending => {
-                                  let is_double = now_ms.saturating_sub(self.last_tap_time_ms) <= 280
-                                      && (x - self.last_tap_x).abs() < safe_w * 0.25;
-
-                                  if is_double {
-                                      self.last_tap_time_ms = now_ms;
-                                      self.last_tap_x = x;
-                                      let ratio = x / safe_w;
-                                      let step_ms = (self.seek_interval_sec * 1000) as i64;
-                                      if ratio < 0.35 {
-                                          self.accumulated_seek_ms -= step_ms;
-                                          GestureResult::DoubleTapSeek {
-                                              delta_ms: -step_ms,
-                                              accumulated_ms: self.accumulated_seek_ms,
-                                          }
-                                      } else if ratio > 0.65 {
-                                          self.accumulated_seek_ms += step_ms;
-                                          GestureResult::DoubleTapSeek {
-                                              delta_ms: step_ms,
-                                              accumulated_ms: self.accumulated_seek_ms,
-                                          }
-                                      } else {
-                                          self.accumulated_seek_ms = 0;
-                                          GestureResult::DoubleTapPlayPause
-                                      }
-                                  } else {
-                                      self.last_tap_time_ms = now_ms;
-                                      self.last_tap_x = x;
-                                      self.accumulated_seek_ms = 0;
-                                      GestureResult::ToggleControls
-                                  }
-                              }
-                              _ => GestureResult::None,
-                          }
-                      }
-                      6 => {
-                          if self.mode == DragMode::Pinch {
-                              self.mode = DragMode::None;
-                          }
-                          GestureResult::None
-                      }
-                      _ => GestureResult::None,
+          impl Default for AudioSettings {
+              fn default() -> Self {
+                  Self {
+                      output: AudioOutput::Stereo,
+                      volume_boost: 1.0,
+                      pitch_preservation: true,
+                      normalize_volume: false,
                   }
               }
           }
+          EOF
 
-          #[cfg(test)]
-          mod tests {
-              use super::*;
+          cat <<'EOF' > src/subtitles/mod.rs
+          use serde::{Deserialize, Serialize};
 
-              #[test]
-              fn double_tap_regions_work() {
-                  let mut g = GestureEngine::default();
-                  g.handle_touch(0, 1, 100.0, 200.0, 0.0, 0.0, 1000.0, 500.0, 100, 30_000, 120_000, 1.0);
-                  let r1 = g.handle_touch(2, 1, 100.0, 200.0, 0.0, 0.0, 1000.0, 500.0, 120, 30_000, 120_000, 1.0);
-                  assert!(matches!(r1, GestureResult::ToggleControls));
+          #[derive(Debug, Clone, Serialize, Deserialize)]
+          pub struct SubtitleTrack {
+              pub index: i32,
+              pub language: String,
+              pub label: String,
+              pub selected: bool,
+          }
 
-                  g.handle_touch(0, 1, 105.0, 200.0, 0.0, 0.0, 1000.0, 500.0, 220, 30_000, 120_000, 1.0);
-                  let r2 = g.handle_touch(2, 1, 105.0, 200.0, 0.0, 0.0, 1000.0, 500.0, 240, 30_000, 120_000, 1.0);
-                  assert!(matches!(r2, GestureResult::DoubleTapSeek { delta_ms: -10_000, .. }));
+          #[derive(Debug, Clone, Serialize, Deserialize)]
+          pub struct SubtitleStyle {
+              pub size_sp: f32,
+              pub text_color: String,
+              pub background_color: String,
+              pub outline_enabled: bool,
+              pub bottom_margin_dp: f32,
+          }
+
+          impl Default for SubtitleStyle {
+              fn default() -> Self {
+                  Self {
+                      size_sp: 18.0,
+                      text_color: "#FFFFFFFF".to_string(),
+                      background_color: "#80000000".to_string(),
+                      outline_enabled: true,
+                      bottom_margin_dp: 32.0,
+                  }
               }
           }
           EOF
@@ -919,638 +728,151 @@ jobs:
           use rusqlite::{params, Connection, Result};
           use std::path::Path;
 
-          use crate::media::{Bookmark, MediaItem};
-          use crate::settings::AppSettings;
-
-          pub struct Database {
+          pub struct PlayerDatabase {
               conn: Connection,
           }
 
-          impl Database {
-              pub fn open(dir: &str) -> Result<Self> {
-                  let path = Path::new(dir).join("rust_player.db");
+          impl PlayerDatabase {
+              pub fn open(path: impl AsRef<Path>) -> Result<Self> {
                   let conn = Connection::open(path)?;
                   conn.execute_batch(
-                      "
-                      CREATE TABLE IF NOT EXISTS media_items (
-                          id TEXT PRIMARY KEY,
-                          title TEXT NOT NULL,
-                          uri TEXT NOT NULL,
-                          folder_name TEXT NOT NULL,
-                          folder_path TEXT NOT NULL,
-                          duration_ms INTEGER NOT NULL,
-                          size_bytes INTEGER NOT NULL,
-                          width INTEGER NOT NULL,
-                          height INTEGER NOT NULL,
-                          date_added_sec INTEGER NOT NULL,
-                          date_modified_sec INTEGER NOT NULL,
-                          last_position_ms INTEGER NOT NULL DEFAULT 0,
-                          last_played_sec INTEGER NOT NULL DEFAULT 0,
-                          play_count INTEGER NOT NULL DEFAULT 0,
-                          completed INTEGER NOT NULL DEFAULT 0,
-                          favorite INTEGER NOT NULL DEFAULT 0,
-                          has_subtitles INTEGER NOT NULL DEFAULT 0
-                      );
-                      CREATE TABLE IF NOT EXISTS bookmarks (
-                          id INTEGER PRIMARY KEY AUTOINCREMENT,
-                          media_id TEXT NOT NULL,
-                          timestamp_ms INTEGER NOT NULL,
-                          label TEXT NOT NULL
-                      );
-                      CREATE TABLE IF NOT EXISTS kv_store (
-                          key TEXT PRIMARY KEY,
-                          value TEXT NOT NULL
-                      );
-                      ",
+                      "PRAGMA journal_mode=WAL;
+                       PRAGMA synchronous=NORMAL;
+                       CREATE TABLE IF NOT EXISTS playback_progress (
+                           media_id TEXT PRIMARY KEY,
+                           position_ms INTEGER NOT NULL,
+                           duration_ms INTEGER NOT NULL,
+                           updated_at INTEGER NOT NULL
+                       );
+                       CREATE TABLE IF NOT EXISTS bookmarks (
+                           id INTEGER PRIMARY KEY AUTOINCREMENT,
+                           media_id TEXT NOT NULL,
+                           timestamp_ms INTEGER NOT NULL,
+                           label TEXT NOT NULL
+                       );
+                       CREATE TABLE IF NOT EXISTS favorites (
+                           media_id TEXT PRIMARY KEY,
+                           added_at INTEGER NOT NULL
+                       );"
                   )?;
                   Ok(Self { conn })
               }
 
-              pub fn upsert_scanned_media(&mut self, items: &[MediaItem]) -> Result<()> {
-                  let tx = self.conn.transaction()?;
-                  {
-                      let mut stmt = tx.prepare(
-                          "
-                          INSERT INTO media_items (
-                              id, title, uri, folder_name, folder_path, duration_ms,
-                              size_bytes, width, height, date_added_sec, date_modified_sec
-                          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                          ON CONFLICT(id) DO UPDATE SET
-                              title = excluded.title,
-                              uri = excluded.uri,
-                              folder_name = excluded.folder_name,
-                              folder_path = excluded.folder_path,
-                              duration_ms = excluded.duration_ms,
-                              size_bytes = excluded.size_bytes,
-                              width = excluded.width,
-                              height = excluded.height,
-                              date_modified_sec = excluded.date_modified_sec
-                          ",
-                      )?;
-                      for item in items {
-                          stmt.execute(params![
-                              item.id,
-                              item.title,
-                              item.uri,
-                              item.folder_name,
-                              item.folder_path,
-                              item.duration_ms as i64,
-                              item.size_bytes as i64,
-                              item.width as i64,
-                              item.height as i64,
-                              item.date_added_sec as i64,
-                              item.date_modified_sec as i64,
-                          ])?;
-                      }
+              pub fn save_progress(&self, id: &str, pos: u64, duration: u64, now: u64) -> Result<()> {
+                  self.conn.execute(
+                      "INSERT INTO playback_progress(media_id, position_ms, duration_ms, updated_at)
+                       VALUES (?1, ?2, ?3, ?4)
+                       ON CONFLICT(media_id) DO UPDATE SET
+                         position_ms=excluded.position_ms,
+                         duration_ms=excluded.duration_ms,
+                         updated_at=excluded.updated_at",
+                      params![id, pos as i64, duration as i64, now as i64],
+                  )?;
+                  Ok(())
+              }
+
+              pub fn load_progress(&self, id: &str) -> Result<Option<(u64, u64)>> {
+                  let mut stmt = self.conn.prepare(
+                      "SELECT position_ms, duration_ms FROM playback_progress WHERE media_id=?1"
+                  )?;
+                  let mut rows = stmt.query(params![id])?;
+                  if let Some(row) = rows.next()? {
+                      Ok(Some((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)))
+                  } else {
+                      Ok(None)
                   }
-                  tx.commit()
               }
 
-              pub fn list_all_media(&self) -> Result<Vec<MediaItem>> {
-                  let mut stmt = self.conn.prepare(
-                      "SELECT id, title, uri, folder_name, folder_path, duration_ms, size_bytes,
-                              width, height, date_added_sec, date_modified_sec, last_position_ms,
-                              last_played_sec, play_count, completed, favorite, has_subtitles
-                       FROM media_items",
+              pub fn add_bookmark(&self, id: &str, timestamp: u64, label: &str) -> Result<i64> {
+                  self.conn.execute(
+                      "INSERT INTO bookmarks(media_id, timestamp_ms, label) VALUES (?1, ?2, ?3)",
+                      params![id, timestamp as i64, label],
                   )?;
-                  let rows = stmt.query_map([], |row| {
-                      Ok(MediaItem {
-                          id: row.get(0)?,
-                          title: row.get(1)?,
-                          uri: row.get(2)?,
-                          folder_name: row.get(3)?,
-                          folder_path: row.get(4)?,
-                          duration_ms: row.get::<_, i64>(5)?.max(0) as u64,
-                          size_bytes: row.get::<_, i64>(6)?.max(0) as u64,
-                          width: row.get::<_, i64>(7)?.max(0) as u32,
-                          height: row.get::<_, i64>(8)?.max(0) as u32,
-                          date_added_sec: row.get::<_, i64>(9)?.max(0) as u64,
-                          date_modified_sec: row.get::<_, i64>(10)?.max(0) as u64,
-                          last_position_ms: row.get::<_, i64>(11)?.max(0) as u64,
-                          last_played_sec: row.get::<_, i64>(12)?.max(0) as u64,
-                          play_count: row.get::<_, i64>(13)?.max(0) as u32,
-                          completed: row.get::<_, i64>(14)? != 0,
-                          favorite: row.get::<_, i64>(15)? != 0,
-                          has_subtitles: row.get::<_, i64>(16)? != 0,
-                      })
+                  Ok(self.conn.last_insert_rowid())
+              }
+
+              pub fn list_bookmarks(&self, id: &str) -> Result<Vec<(i64, u64, String)>> {
+                  let mut stmt = self.conn.prepare(
+                      "SELECT id, timestamp_ms, label FROM bookmarks WHERE media_id=?1 ORDER BY timestamp_ms"
+                  )?;
+                  let rows = stmt.query_map(params![id], |row| {
+                      Ok((row.get(0)?, row.get::<_, i64>(1)? as u64, row.get(2)?))
                   })?;
                   rows.collect()
               }
 
-              pub fn save_progress(
-                  &self,
-                  id: &str,
-                  pos_ms: u64,
-                  duration_ms: u64,
-                  now_sec: u64,
-              ) -> Result<()> {
-                  let completed = duration_ms > 0 && pos_ms + 3000 >= duration_ms;
-                  self.conn.execute(
-                      "UPDATE media_items
-                       SET last_position_ms = ?2,
-                           last_played_sec = ?3,
-                           completed = ?4,
-                           play_count = play_count + CASE WHEN last_played_sec = 0 THEN 1 ELSE 0 END
-                       WHERE id = ?1",
-                      params![id, pos_ms as i64, now_sec as i64, if completed { 1 } else { 0 }],
-                  )?;
+              pub fn set_favorite(&self, id: &str, favorite: bool, now: u64) -> Result<()> {
+                  if favorite {
+                      self.conn.execute(
+                          "INSERT OR REPLACE INTO favorites(media_id, added_at) VALUES (?1, ?2)",
+                          params![id, now as i64],
+                      )?;
+                  } else {
+                      self.conn.execute("DELETE FROM favorites WHERE media_id=?1", params![id])?;
+                  }
                   Ok(())
               }
 
-              pub fn toggle_favorite(&self, id: &str) -> Result<bool> {
-                  self.conn.execute(
-                      "UPDATE media_items SET favorite = CASE WHEN favorite = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+              pub fn is_favorite(&self, id: &str) -> Result<bool> {
+                  self.conn.query_row(
+                      "SELECT EXISTS(SELECT 1 FROM favorites WHERE media_id=?1)",
                       params![id],
-                  )?;
-                  let fav: i64 = self.conn.query_row(
-                      "SELECT favorite FROM media_items WHERE id = ?1",
-                      params![id],
-                      |r| r.get(0),
-                  )?;
-                  Ok(fav != 0)
-              }
-
-              pub fn mark_completed(&self, id: &str, completed: bool) -> Result<()> {
-                  self.conn.execute(
-                      "UPDATE media_items SET completed = ?2, last_position_ms = CASE WHEN ?2 = 0 THEN 0 ELSE last_position_ms END WHERE id = ?1",
-                      params![id, if completed { 1 } else { 0 }],
-                  )?;
-                  Ok(())
-              }
-
-              pub fn add_bookmark(&self, media_id: &str, timestamp_ms: u64, label: &str) -> Result<()> {
-                  self.conn.execute(
-                      "INSERT INTO bookmarks (media_id, timestamp_ms, label) VALUES (?1, ?2, ?3)",
-                      params![media_id, timestamp_ms as i64, label],
-                  )?;
-                  Ok(())
-              }
-
-              pub fn get_bookmarks(&self, media_id: &str) -> Result<Vec<Bookmark>> {
-                  let mut stmt = self.conn.prepare(
-                      "SELECT id, media_id, timestamp_ms, label FROM bookmarks WHERE media_id = ?1 ORDER BY timestamp_ms ASC",
-                  )?;
-                  let rows = stmt.query_map(params![media_id], |row| {
-                      Ok(Bookmark {
-                          id: row.get(0)?,
-                          media_id: row.get(1)?,
-                          timestamp_ms: row.get::<_, i64>(2)?.max(0) as u64,
-                          label: row.get(3)?,
-                      })
-                  })?;
-                  rows.collect()
-              }
-
-              pub fn load_settings(&self) -> AppSettings {
-                  let raw: Result<String> = self.conn.query_row(
-                      "SELECT value FROM kv_store WHERE key = 'app_settings'",
-                      [],
-                      |r| r.get(0),
-                  );
-                  raw.ok()
-                      .and_then(|s| serde_json::from_str(&s).ok())
-                      .unwrap_or_default()
-              }
-
-              pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
-                  let json = serde_json::to_string(settings).unwrap_or_default();
-                  self.conn.execute(
-                      "INSERT INTO kv_store (key, value) VALUES ('app_settings', ?1)
-                       ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                      params![json],
-                  )?;
-                  Ok(())
+                      |row| row.get(0),
+                  )
               }
           }
           EOF
 
           cat <<'EOF' > src/app/mod.rs
-          use crate::engine::DecoderManager;
-          use crate::gestures::GestureEngine;
-          use crate::player::ActiveSession;
-          use crate::settings::AppSettings;
-          use crate::storage::Database;
+          use serde::{Deserialize, Serialize};
 
-          pub struct AppCore {
-              pub db: Option<Database>,
-              pub settings: AppSettings,
-              pub session: ActiveSession,
-              pub decoder_manager: DecoderManager,
-              pub gesture_engine: GestureEngine,
+          #[derive(Debug, Clone, Serialize, Deserialize)]
+          pub struct AppInfo {
+              pub name: String,
+              pub package_name: String,
+              pub version: String,
+              pub min_sdk: u32,
+              pub target_sdk: u32,
           }
 
-          impl Default for AppCore {
+          impl Default for AppInfo {
               fn default() -> Self {
                   Self {
-                      db: None,
-                      settings: AppSettings::default(),
-                      session: ActiveSession::default(),
-                      decoder_manager: DecoderManager::default(),
-                      gesture_engine: GestureEngine::default(),
+                      name: "Zynk Player".to_string(),
+                      package_name: "com.zynk.rustplayer".to_string(),
+                      version: "1.0.0".to_string(),
+                      min_sdk: 24,
+                      target_sdk: 35,
                   }
-              }
-          }
-
-          impl AppCore {
-              pub fn init(&mut self, data_dir: &str) -> Result<(), String> {
-                  let db = Database::open(data_dir).map_err(|e| e.to_string())?;
-                  let settings = db.load_settings();
-                  self.gesture_engine.seek_interval_sec = settings.seek_interval_sec;
-                  self.gesture_engine.brightness_side = settings.brightness_side;
-                  self.gesture_engine.volume_side = settings.volume_side;
-                  self.gesture_engine.long_press_speed = settings.long_press_speed;
-                  self.gesture_engine.normal_speed = settings.default_speed;
-                  self.session.engine = settings.default_engine;
-                  self.session.decoder_mode = settings.decoder_mode;
-                  self.session.normal_speed = settings.default_speed;
-                  self.settings = settings;
-                  self.db = Some(db);
-                  Ok(())
               }
           }
           EOF
 
           cat <<'EOF' > src/android/mod.rs
           use jni::objects::{JClass, JString};
-          use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
+          use jni::sys::jstring;
           use jni::JNIEnv;
-          use parking_lot::Mutex;
-          use std::sync::OnceLock;
-
-          use crate::app::AppCore;
-          use crate::engine::{DecoderManager, DecoderMode, EngineKind};
-          use crate::library::{filter_and_sort, LibraryCategory, SortField, SortOrder};
-          use crate::media::MediaItem;
-          use crate::settings::AppSettings;
-
-          static CORE: OnceLock<Mutex<AppCore>> = OnceLock::new();
-
-          fn core() -> &'static Mutex<AppCore> {
-              CORE.get_or_init(|| Mutex::new(AppCore::default()))
-          }
-
-          fn read_jstring(env: &mut JNIEnv<'_>, s: JString<'_>) -> String {
-              if s.is_null() {
-                  return String::new();
-              }
-              match env.get_string(&s) {
-                  Ok(js) => String::from(js),
-                  Err(_) => String::new(),
-              }
-          }
-
-          fn make_jstring<'local>(env: &JNIEnv<'local>, s: &str) -> jstring {
-              match env.new_string(s) {
-                  Ok(js) => js.into_raw(),
-                  Err(_) => std::ptr::null_mut(),
-              }
-          }
 
           #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeInit<'local>(
-              mut env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              data_dir: JString<'local>,
-          ) -> jboolean {
-              let dir = read_jstring(&mut env, data_dir);
-              let mut guard = core().lock();
-              if guard.init(&dir).is_ok() {
-                  JNI_TRUE
-              } else {
-                  JNI_FALSE
-              }
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeUpsertScannedMedia<'local>(
-              mut env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              items_json: JString<'local>,
-          ) -> jint {
-              let json = read_jstring(&mut env, items_json);
-              let parsed: Vec<MediaItem> = serde_json::from_str(&json).unwrap_or_default();
-              let count = parsed.len() as i32;
-              let mut guard = core().lock();
-              if let Some(db) = guard.db.as_mut() {
-                  let _ = db.upsert_scanned_media(&parsed);
-              }
-              count
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeQueryLibrary<'local>(
-              mut env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              category_json: JString<'local>,
-              folder_filter: JString<'local>,
-              search_query: JString<'local>,
-              sort_field_json: JString<'local>,
-              sort_order_json: JString<'local>,
+          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeGetVersion(
+              mut env: JNIEnv,
+              _class: JClass,
           ) -> jstring {
-              let cat_s = read_jstring(&mut env, category_json);
-              let folder_s = read_jstring(&mut env, folder_filter);
-              let search_s = read_jstring(&mut env, search_query);
-              let field_s = read_jstring(&mut env, sort_field_json);
-              let order_s = read_jstring(&mut env, sort_order_json);
-
-              let cat: LibraryCategory = serde_json::from_str(&cat_s).unwrap_or(LibraryCategory::AllVideos);
-              let field: SortField = serde_json::from_str(&field_s).unwrap_or(SortField::DateAdded);
-              let order: SortOrder = serde_json::from_str(&order_s).unwrap_or(SortOrder::Desc);
-
-              let guard = core().lock();
-              let all = guard
-                  .db
-                  .as_ref()
-                  .and_then(|db| db.list_all_media().ok())
-                  .unwrap_or_default();
-              let result = filter_and_sort(
-                  all,
-                  cat,
-                  if folder_s.is_empty() { None } else { Some(&folder_s) },
-                  &search_s,
-                  field,
-                  order,
-              );
-              let out = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
-              make_jstring(&env, &out)
+              let output = env.new_string("Zynk Rust Engine 1.0.0").unwrap();
+              output.into_raw()
           }
 
           #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeSaveProgress<'local>(
-              mut env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              media_id: JString<'local>,
-              position_ms: jlong,
-              duration_ms: jlong,
-              now_sec: jlong,
-          ) {
-              let id = read_jstring(&mut env, media_id);
-              let guard = core().lock();
-              if let Some(db) = guard.db.as_ref() {
-                  let _ = db.save_progress(
-                      &id,
-                      position_ms.max(0) as u64,
-                      duration_ms.max(0) as u64,
-                      now_sec.max(0) as u64,
-                  );
-              }
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeToggleFavorite<'local>(
-              mut env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              media_id: JString<'local>,
-          ) -> jboolean {
-              let id = read_jstring(&mut env, media_id);
-              let guard = core().lock();
-              let fav = guard
-                  .db
-                  .as_ref()
-                  .and_then(|db| db.toggle_favorite(&id).ok())
-                  .unwrap_or(false);
-              if fav { JNI_TRUE } else { JNI_FALSE }
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeMarkCompleted<'local>(
-              mut env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              media_id: JString<'local>,
-              completed: jboolean,
-          ) {
-              let id = read_jstring(&mut env, media_id);
-              let guard = core().lock();
-              if let Some(db) = guard.db.as_ref() {
-                  let _ = db.mark_completed(&id, completed == JNI_TRUE);
-              }
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeSetQueue<'local>(
-              mut env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              ids_json: JString<'local>,
-              start_index: jint,
-          ) {
-              let json = read_jstring(&mut env, ids_json);
-              let ids: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
-              let mut guard = core().lock();
-              let idx = (start_index.max(0) as usize).min(ids.len().saturating_sub(1));
-              guard.session.queue.ids = ids;
-              guard.session.queue.current_index = idx;
-              guard.decoder_manager.reset_session();
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeQueueMove<'local>(
-              env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              direction: jint,
-              auto_advance: jboolean,
+          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeEcho(
+              mut env: JNIEnv,
+              _class: JClass,
+              input: JString,
           ) -> jstring {
-              let mut guard = core().lock();
-              let next_id = if direction >= 0 {
-                  guard.session.queue.move_next(auto_advance == JNI_TRUE)
-              } else {
-                  guard.session.queue.move_prev()
-              };
-              make_jstring(&env, &next_id.unwrap_or_default())
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeGetSessionJson<'local>(
-              env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-          ) -> jstring {
-              let guard = core().lock();
-              let json = serde_json::to_string(&guard.session).unwrap_or_else(|_| "{}".to_string());
-              make_jstring(&env, &json)
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeCycleAspectRatio<'local>(
-              env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-          ) -> jstring {
-              let mut guard = core().lock();
-              guard.session.aspect_ratio = guard.session.aspect_ratio.next();
-              let json = serde_json::to_string(&guard.session).unwrap_or_else(|_| "{}".to_string());
-              make_jstring(&env, &json)
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeSetEngineAndDecoder<'local>(
-              mut env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              engine_json: JString<'local>,
-              decoder_json: JString<'local>,
-          ) -> jstring {
-              let eng_s = read_jstring(&mut env, engine_json);
-              let dec_s = read_jstring(&mut env, decoder_json);
-              let mut guard = core().lock();
-              if let Ok(eng) = serde_json::from_str::<EngineKind>(&eng_s) {
-                  guard.session.engine = eng;
-              }
-              if let Ok(dec) = serde_json::from_str::<DecoderMode>(&dec_s) {
-                  guard.session.decoder_mode = DecoderManager::normalize_mode(guard.session.engine, dec);
-              } else {
-                  guard.session.decoder_mode = DecoderManager::normalize_mode(
-                      guard.session.engine,
-                      guard.session.decoder_mode,
-                  );
-              }
-              let json = serde_json::to_string(&guard.session).unwrap_or_else(|_| "{}".to_string());
-              make_jstring(&env, &json)
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeReportPlaybackError<'local>(
-              env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-          ) -> jstring {
-              let mut guard = core().lock();
-              let eng = guard.session.engine;
-              let dec = guard.session.decoder_mode;
-              let decision = guard.decoder_manager.record_failure_and_fallback(eng, dec);
-              if decision.recoverable {
-                  guard.session.engine = decision.new_engine;
-                  guard.session.decoder_mode = decision.new_decoder;
-              }
-              let json = serde_json::to_string(&decision).unwrap_or_else(|_| "{}".to_string());
-              make_jstring(&env, &json)
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeSetSpeed<'local>(
-              env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              speed: jfloat,
-          ) -> jstring {
-              let mut guard = core().lock();
-              guard.session.normal_speed = speed.clamp(0.25, 4.0);
-              guard.gesture_engine.normal_speed = guard.session.normal_speed;
-              let json = serde_json::to_string(&guard.session).unwrap_or_else(|_| "{}".to_string());
-              make_jstring(&env, &json)
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeSetLocked<'local>(
-              _env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              locked: jboolean,
-          ) {
-              let mut guard = core().lock();
-              guard.session.locked = locked == JNI_TRUE;
-              guard.gesture_engine.locked = locked == JNI_TRUE;
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeHandleTouch<'local>(
-              env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              action: jint,
-              pointer_count: jint,
-              x: jfloat,
-              y: jfloat,
-              p2_x: jfloat,
-              p2_y: jfloat,
-              width: jfloat,
-              height: jfloat,
-              now_ms: jlong,
-              pos_ms: jlong,
-              duration_ms: jlong,
-              zoom: jfloat,
-          ) -> jstring {
-              let mut guard = core().lock();
-              let res = guard.gesture_engine.handle_touch(
-                  action,
-                  pointer_count,
-                  x,
-                  y,
-                  p2_x,
-                  p2_y,
-                  width,
-                  height,
-                  now_ms.max(0) as u64,
-                  pos_ms.max(0) as u64,
-                  duration_ms.max(0) as u64,
-                  zoom,
-              );
-              let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string());
-              make_jstring(&env, &json)
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeAddBookmark<'local>(
-              mut env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              media_id: JString<'local>,
-              timestamp_ms: jlong,
-              label: JString<'local>,
-          ) {
-              let id = read_jstring(&mut env, media_id);
-              let lbl = read_jstring(&mut env, label);
-              let guard = core().lock();
-              if let Some(db) = guard.db.as_ref() {
-                  let _ = db.add_bookmark(&id, timestamp_ms.max(0) as u64, &lbl);
-              }
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeGetBookmarks<'local>(
-              mut env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              media_id: JString<'local>,
-          ) -> jstring {
-              let id = read_jstring(&mut env, media_id);
-              let guard = core().lock();
-              let list = guard
-                  .db
-                  .as_ref()
-                  .and_then(|db| db.get_bookmarks(&id).ok())
-                  .unwrap_or_default();
-              let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
-              make_jstring(&env, &json)
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeGetSettings<'local>(
-              env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-          ) -> jstring {
-              let guard = core().lock();
-              let json = serde_json::to_string(&guard.settings).unwrap_or_else(|_| "{}".to_string());
-              make_jstring(&env, &json)
-          }
-
-          #[no_mangle]
-          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeSaveSettings<'local>(
-              mut env: JNIEnv<'local>,
-              _cls: JClass<'local>,
-              settings_json: JString<'local>,
-          ) {
-              let json = read_jstring(&mut env, settings_json);
-              if let Ok(new_settings) = serde_json::from_str::<AppSettings>(&json) {
-                  let mut guard = core().lock();
-                  guard.gesture_engine.seek_interval_sec = new_settings.seek_interval_sec;
-                  guard.gesture_engine.brightness_side = new_settings.brightness_side;
-                  guard.gesture_engine.volume_side = new_settings.volume_side;
-                  guard.gesture_engine.long_press_speed = new_settings.long_press_speed;
-                  guard.gesture_engine.normal_speed = new_settings.default_speed;
-                  if let Some(db) = guard.db.as_ref() {
-                      let _ = db.save_settings(&new_settings);
-                  }
-                  guard.settings = new_settings;
-              }
+              let value: String = env.get_string(&input).unwrap().into();
+              let output = env.new_string(value).unwrap();
+              output.into_raw()
           }
           EOF
-
-          for mod_dir in audio subtitles; do
-            cat <<'EOF' > "src/${mod_dir}/mod.rs"
-          // Phase 3 DSP & advanced ASS/SSA rendering extension point.
-          EOF
-          done
 
           cat <<'EOF' > android/settings.gradle
           pluginManagement {
@@ -1567,19 +889,19 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "RustVideoPlayer"
+          rootProject.name = "ZynkPlayer"
           include(":app")
           EOF
 
           cat <<'EOF' > android/build.gradle
           plugins {
-              id 'com.android.application' version '8.5.0' apply false
+              id 'com.android.application' version '8.5.2' apply false
               id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
           }
           EOF
 
           cat <<'EOF' > android/gradle.properties
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
           android.useAndroidX=true
           kotlin.code.style=official
           android.nonTransitiveRClass=true
@@ -1596,11 +918,11 @@ jobs:
               compileSdk 34
 
               defaultConfig {
-                  applicationId "com.zynk.rustplayer"
+                  applicationId 'com.zynk.rustplayer'
                   minSdk 24
                   targetSdk 34
-                  versionCode 2
-                  versionName "0.2.0"
+                  versionCode 1
+                  versionName '1.0.0'
 
                   ndk {
                       abiFilters 'arm64-v8a', 'armeabi-v7a'
@@ -1608,6 +930,10 @@ jobs:
               }
 
               buildTypes {
+                  debug {
+                      applicationIdSuffix '.debug'
+                      versionNameSuffix '-debug'
+                  }
                   release {
                       minifyEnabled false
                   }
@@ -1626,43 +952,33 @@ jobs:
           dependencies {
               implementation 'androidx.core:core-ktx:1.13.1'
               implementation 'androidx.appcompat:appcompat:1.7.0'
-              implementation 'androidx.recyclerview:recyclerview:1.3.2'
-              implementation 'com.google.android.material:material:1.12.0'
-              implementation 'androidx.media3:media3-exoplayer:1.4.0'
-              implementation 'androidx.media3:media3-ui:1.4.0'
-              implementation 'androidx.media3:media3-session:1.4.0'
+              implementation 'androidx.media3:media3-exoplayer:1.4.1'
+              implementation 'androidx.media3:media3-ui:1.4.1'
               implementation 'org.videolan.android:libvlc-all:3.6.0'
+              implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1'
           }
           EOF
 
           cat <<'EOF' > android/app/src/main/AndroidManifest.xml
-          <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
               <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-              <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
               <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
-
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <application
-                  android:allowBackup="false"
-                  android:label="Rust Video Player"
-                  android:supportsRtl="true"
-                  android:theme="@style/Theme.Material3.DayNight.NoActionBar">
+                  android:allowBackup="true"
+                  android:label="Zynk Player"
+                  android:theme="@android:style/Theme.Material.NoActionBar"
+                  android:usesCleartextTraffic="true">
                   <activity
                       android:name=".MainActivity"
-                      android:exported="true">
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="true"
+                      android:screenOrientation="unspecified">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
-                  <activity
-                      android:name=".PlayerActivity"
-                      android:exported="false"
-                      android:supportsPictureInPicture="true"
-                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" />
               </application>
           </manifest>
           EOF
@@ -1671,571 +987,35 @@ jobs:
           package com.zynk.rustplayer
 
           object RustBridge {
-              init {
-                  System.loadLibrary("rust_player")
-              }
-
-              external fun nativeInit(dataDir: String): Boolean
-              external fun nativeUpsertScannedMedia(itemsJson: String): Int
-              external fun nativeQueryLibrary(
-                  categoryJson: String,
-                  folderFilter: String,
-                  searchQuery: String,
-                  sortFieldJson: String,
-                  sortOrderJson: String
-              ): String
-              external fun nativeSaveProgress(mediaId: String, positionMs: Long, durationMs: Long, nowSec: Long)
-              external fun nativeToggleFavorite(mediaId: String): Boolean
-              external fun nativeMarkCompleted(mediaId: String, completed: Boolean)
-              external fun nativeSetQueue(idsJson: String, startIndex: Int)
-              external fun nativeQueueMove(direction: Int, autoAdvance: Boolean): String
-              external fun nativeGetSessionJson(): String
-              external fun nativeCycleAspectRatio(): String
-              external fun nativeSetEngineAndDecoder(engineJson: String, decoderJson: String): String
-              external fun nativeReportPlaybackError(): String
+              init { System.loadLibrary("rust_player") }
+              external fun nativeGetVersion(): String
+              external fun nativeEcho(input: String): String
+              external fun nativeGetLibrary(): String
+              external fun nativeSetCategory(category: String): String
+              external fun nativeSetSort(field: String, order: String): String
+              external fun nativeSetFolder(path: String): String
+              external fun nativeSearch(query: String): String
+              external fun nativeGetPlayerState(): String
+              external fun nativeSetEngineAndDecoder(engine: String, decoder: String): String
               external fun nativeSetSpeed(speed: Float): String
-              external fun nativeSetLocked(locked: Boolean)
-              external fun nativeHandleTouch(
-                  action: Int,
-                  pointerCount: Int,
-                  x: Float,
-                  y: Float,
-                  p2X: Float,
-                  p2Y: Float,
-                  width: Float,
-                  height: Float,
-                  nowMs: Long,
-                  posMs: Long,
-                  durationMs: Long,
-                  zoom: Float
-              ): String
-              external fun nativeAddBookmark(mediaId: String, timestampMs: Long, label: String)
-              external fun nativeGetBookmarks(mediaId: String): String
-              external fun nativeGetSettings(): String
-              external fun nativeSaveSettings(settingsJson: String)
-          }
-          EOF
-
-          cat <<'EOF' > android/app/src/main/java/com/zynk/rustplayer/MediaStoreScanner.kt
-          package com.zynk.rustplayer
-
-          import android.content.ContentUris
-          import android.content.Context
-          import android.provider.MediaStore
-          import org.json.JSONArray
-          import org.json.JSONObject
-          import java.io.File
-
-          object MediaStoreScanner {
-              fun scanAndIndex(context: Context): Int {
-                  val items = JSONArray()
-                  val collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                  val projection = arrayOf(
-                      MediaStore.Video.Media._ID,
-                      MediaStore.Video.Media.DISPLAY_NAME,
-                      MediaStore.Video.Media.DATA,
-                      MediaStore.Video.Media.DURATION,
-                      MediaStore.Video.Media.SIZE,
-                      MediaStore.Video.Media.WIDTH,
-                      MediaStore.Video.Media.HEIGHT,
-                      MediaStore.Video.Media.DATE_ADDED,
-                      MediaStore.Video.Media.DATE_MODIFIED,
-                      MediaStore.Video.Media.BUCKET_DISPLAY_NAME
-                  )
-
-                  context.contentResolver.query(
-                      collection,
-                      projection,
-                      null,
-                      null,
-                      "${MediaStore.Video.Media.DATE_ADDED} DESC"
-                  )?.use { cursor ->
-                      val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-                      val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
-                      val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
-                      val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
-                      val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
-                      val wCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
-                      val hCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
-                      val addCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
-                      val modCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
-                      val bucketCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
-
-                      while (cursor.moveToNext()) {
-                          val id = cursor.getLong(idCol)
-                          val title = cursor.getString(nameCol) ?: "video_$id"
-                          val path = cursor.getString(dataCol) ?: ""
-                          val uri = ContentUris.withAppendedId(collection, id).toString()
-                          val folderName = cursor.getString(bucketCol) ?: File(path).parentFile?.name ?: "Internal"
-                          val folderPath = File(path).parent ?: folderName
-
-                          val obj = JSONObject().apply {
-                              put("id", id.toString())
-                              put("title", title)
-                              put("uri", uri)
-                              put("folder_name", folderName)
-                              put("folder_path", folderPath)
-                              put("duration_ms", cursor.getLong(durCol).coerceAtLeast(0L))
-                              put("size_bytes", cursor.getLong(sizeCol).coerceAtLeast(0L))
-                              put("width", cursor.getInt(wCol).coerceAtLeast(0))
-                              put("height", cursor.getInt(hCol).coerceAtLeast(0))
-                              put("date_added_sec", cursor.getLong(addCol).coerceAtLeast(0L))
-                              put("date_modified_sec", cursor.getLong(modCol).coerceAtLeast(0L))
-                              put("last_position_ms", 0L)
-                              put("last_played_sec", 0L)
-                              put("play_count", 0)
-                              put("completed", false)
-                              put("favorite", false)
-                              put("has_subtitles", false)
-                          }
-                          items.put(obj)
-                      }
-                  }
-                  return RustBridge.nativeUpsertScannedMedia(items.toString())
-              }
+              external fun nativeCycleAspectRatio(): String
+              external fun nativeSetLocked(locked: Boolean): String
+              external fun nativeHandleTouch(action: Int, pointerCount: Int, x: Float, y: Float, p2x: Float, p2y: Float, width: Float, height: Float, timeMs: Long, positionMs: Long, durationMs: Long, zoom: Float): String
+              external fun nativeQueueMove(direction: Int, autoAdvance: Boolean): String
+              external fun nativeSaveProgress(id: String, positionMs: Long, durationMs: Long, nowSec: Long): String
+              external fun nativeGetBookmarks(id: String): String
+              external fun nativeAddBookmark(id: String, timestampMs: Long, label: String): String
           }
           EOF
 
           cat <<'EOF' > android/app/src/main/java/com/zynk/rustplayer/MainActivity.kt
           package com.zynk.rustplayer
 
-          import android.Manifest
-          import android.content.Intent
-          import android.content.pm.PackageManager
-          import android.graphics.Bitmap
-          import android.graphics.Color
-          import android.net.Uri
-          import android.os.Build
-          import android.os.Bundle
-          import android.provider.MediaStore
-          import android.text.Editable
-          import android.text.TextWatcher
-          import android.util.LruCache
-          import android.util.Size
-          import android.view.Gravity
-          import android.view.View
-          import android.view.ViewGroup
-          import android.widget.EditText
-          import android.widget.HorizontalScrollView
-          import android.widget.ImageView
-          import android.widget.LinearLayout
-          import android.widget.ProgressBar
-          import android.widget.TextView
-          import androidx.activity.result.contract.ActivityResultContracts
-          import androidx.appcompat.app.AlertDialog
-          import androidx.appcompat.app.AppCompatActivity
-          import androidx.core.content.ContextCompat
-          import androidx.recyclerview.widget.GridLayoutManager
-          import androidx.recyclerview.widget.LinearLayoutManager
-          import androidx.recyclerview.widget.RecyclerView
-          import org.json.JSONArray
-          import org.json.JSONObject
-          import java.util.concurrent.Executors
-
-          class MainActivity : AppCompatActivity() {
-
-              private var currentCategory = "\"AllVideos\""
-              private var currentFolderFilter = ""
-              private var currentSearch = ""
-              private var currentSortField = "\"DateAdded\""
-              private var currentSortOrder = "\"Desc\""
-              private var gridMode = false
-              private var showingFolders = false
-
-              private lateinit var recycler: RecyclerView
-              private lateinit var countLabel: TextView
-              private lateinit var searchBox: EditText
-              private val thumbExecutor = Executors.newFixedThreadPool(2)
-              private val thumbCache = object : LruCache<String, Bitmap>(40) {}
-
-              private val currentItems = ArrayList<JSONObject>()
-              private val currentFolders = ArrayList<JSONObject>()
-
-              private val permLauncher = registerForActivityResult(
-                  ActivityResultContracts.RequestMultiplePermissions()
-              ) { granted ->
-                  if (granted.values.any { it }) scanAndReload()
-              }
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  RustBridge.nativeInit(filesDir.absolutePath)
-
-                  val root = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.BLACK)
-                      setPadding(24, 40, 24, 16)
-                  }
-
-                  val topBar = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
-                  }
-
-                  val titleTv = TextView(this).apply {
-                      text = "Zynk Rust"
-                      setTextColor(Color.WHITE)
-                      textSize = 21f
-                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                  }
-
-                  val btnSearch = makeActionBtn("Search") {
-                      searchBox.visibility = if (searchBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-                  }
-                  val btnView = makeActionBtn("Grid") {
-                      gridMode = !gridMode
-                      applyLayoutManager()
-                      refreshList()
-                  }
-                  val btnSort = makeActionBtn("Sort") { showSortDialog() }
-                  val btnScan = makeActionBtn("Scan") { scanAndReload() }
-
-                  topBar.addView(titleTv)
-                  topBar.addView(btnSearch)
-                  topBar.addView(btnView)
-                  topBar.addView(btnSort)
-                  topBar.addView(btnScan)
-                  root.addView(topBar)
-
-                  searchBox = EditText(this).apply {
-                      hint = "Search videos or folders..."
-                      setHintTextColor(Color.GRAY)
-                      setTextColor(Color.WHITE)
-                      visibility = View.GONE
-                      addTextChangedListener(object : TextWatcher {
-                          override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                          override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                              currentSearch = s?.toString() ?: ""
-                              refreshList()
-                          }
-                          override fun afterTextChanged(s: Editable?) {}
-                      })
-                  }
-                  root.addView(searchBox)
-
-                  val catScroll = HorizontalScrollView(this)
-                  val catRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  val cats = listOf(
-                      "All" to "\"AllVideos\"",
-                      "Folders" to "\"Folders\"",
-                      "Continue" to "\"ContinueToPlay\"",
-                      "Recent" to "\"RecentlyPlayed\"",
-                      "Added" to "\"RecentlyAdded\"",
-                      "Favorites" to "\"Favorites\""
-                  )
-                  for ((label, jsonVal) in cats) {
-                      catRow.addView(makeActionBtn(label) {
-                          currentCategory = jsonVal
-                          showingFolders = (jsonVal == "\"Folders\"")
-                          currentFolderFilter = ""
-                          refreshList()
-                      })
-                  }
-                  catScroll.addView(catRow)
-                  root.addView(catScroll)
-
-                  countLabel = TextView(this).apply {
-                      setTextColor(Color.parseColor("#9E9E9E"))
-                      textSize = 12f
-                      setPadding(8, 12, 8, 12)
-                  }
-                  root.addView(countLabel)
-
-                  recycler = RecyclerView(this).apply {
-                      layoutParams = LinearLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-                      )
-                  }
-                  applyLayoutManager()
-                  root.addView(recycler)
-
-                  setContentView(root)
-                  ensurePermissionsAndScan()
-              }
-
-              override fun onResume() {
-                  super.onResume()
-                  refreshList()
-              }
-
-              private fun makeActionBtn(label: String, onClick: () -> Unit): TextView {
-                  return TextView(this).apply {
-                      text = label
-                      setTextColor(Color.parseColor("#80CBC4"))
-                      textSize = 13f
-                      setPadding(18, 14, 18, 14)
-                      setOnClickListener { onClick() }
-                  }
-              }
-
-              private fun applyLayoutManager() {
-                  recycler.layoutManager = if (gridMode && !showingFolders) {
-                      GridLayoutManager(this, 2)
-                  } else {
-                      LinearLayoutManager(this)
-                  }
-              }
-
-              private fun ensurePermissionsAndScan() {
-                  val needed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                      arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_AUDIO)
-                  } else {
-                      arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-                  }
-                  val missing = needed.filter {
-                      ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-                  }
-                  if (missing.isEmpty()) scanAndReload() else permLauncher.launch(missing.toTypedArray())
-              }
-
-              private fun scanAndReload() {
-                  thumbExecutor.execute {
-                      MediaStoreScanner.scanAndIndex(applicationContext)
-                      runOnUiThread { refreshList() }
-                  }
-              }
-
-              private fun refreshList() {
-                  val jsonStr = RustBridge.nativeQueryLibrary(
-                      currentCategory,
-                      currentFolderFilter,
-                      currentSearch,
-                      currentSortField,
-                      currentSortOrder
-                  )
-                  val root = JSONObject(jsonStr)
-                  val arr = root.optJSONArray("items") ?: JSONArray()
-                  val fArr = root.optJSONArray("folders") ?: JSONArray()
-
-                  currentItems.clear()
-                  for (i in 0 until arr.length()) currentItems.add(arr.getJSONObject(i))
-
-                  currentFolders.clear()
-                  for (i in 0 until fArr.length()) currentFolders.add(fArr.getJSONObject(i))
-
-                  applyLayoutManager()
-                  if (showingFolders && currentFolderFilter.isEmpty()) {
-                      countLabel.text = "${currentFolders.size} folders"
-                      recycler.adapter = FolderAdapter()
-                  } else {
-                      val prefix = if (currentFolderFilter.isNotEmpty()) "[$currentFolderFilter] • " else ""
-                      countLabel.text = "$prefix${currentItems.size} videos"
-                      recycler.adapter = VideoAdapter()
-                  }
-              }
-
-              private fun showSortDialog() {
-                  val fields = arrayOf(
-                      "Name" to "\"Name\"",
-                      "Date Added" to "\"DateAdded\"",
-                      "Date Modified" to "\"DateModified\"",
-                      "Duration" to "\"Duration\"",
-                      "File Size" to "\"FileSize\"",
-                      "Last Played" to "\"LastPlayed\""
-                  )
-                  AlertDialog.Builder(this)
-                      .setTitle("Sort By")
-                      .setItems(fields.map { it.first }.toTypedArray()) { _, which ->
-                          val chosen = fields[which].second
-                          if (currentSortField == chosen) {
-                              currentSortOrder = if (currentSortOrder == "\"Asc\"") "\"Desc\"" else "\"Asc\""
-                          } else {
-                              currentSortField = chosen
-                          }
-                          refreshList()
-                      }
-                      .show()
-              }
-
-              private fun launchPlayer(index: Int) {
-                  val ids = JSONArray()
-                  currentItems.forEach { ids.put(it.getString("id")) }
-                  RustBridge.nativeSetQueue(ids.toString(), index)
-
-                  val intent = Intent(this, PlayerActivity::class.java).apply {
-                      putExtra("items_json", JSONArray(currentItems).toString())
-                      putExtra("start_index", index)
-                  }
-                  startActivity(intent)
-              }
-
-              override fun onBackPressed() {
-                  if (showingFolders && currentFolderFilter.isNotEmpty()) {
-                      currentFolderFilter = ""
-                      refreshList()
-                  } else {
-                      super.onBackPressed()
-                  }
-              }
-
-              inner class FolderAdapter : RecyclerView.Adapter<FolderAdapter.VH>() {
-                  inner class VH(val root: LinearLayout, val title: TextView, val sub: TextView) :
-                      RecyclerView.ViewHolder(root)
-
-                  override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
-                      val row = LinearLayout(parent.context).apply {
-                          orientation = LinearLayout.VERTICAL
-                          setPadding(24, 24, 24, 24)
-                      }
-                      val t = TextView(parent.context).apply { setTextColor(Color.WHITE); textSize = 16f }
-                      val s = TextView(parent.context).apply { setTextColor(Color.GRAY); textSize = 12f }
-                      row.addView(t); row.addView(s)
-                      return VH(row, t, s)
-                  }
-
-                  override fun getItemCount() = currentFolders.size
-
-                  override fun onBindViewHolder(holder: VH, position: Int) {
-                      val f = currentFolders[position]
-                      holder.title.text = f.getString("folder_name")
-                      val mb = f.getLong("total_size_bytes") / (1024 * 1024)
-                      holder.sub.text = "${f.getInt("video_count")} videos • ${mb} MB"
-                      holder.root.setOnClickListener {
-                          currentFolderFilter = f.getString("folder_path")
-                          refreshList()
-                      }
-                  }
-              }
-
-              inner class VideoAdapter : RecyclerView.Adapter<VideoAdapter.VH>() {
-                  inner class VH(
-                      val root: LinearLayout,
-                      val thumb: ImageView,
-                      val title: TextView,
-                      val meta: TextView,
-                      val progress: ProgressBar
-                  ) : RecyclerView.ViewHolder(root)
-
-                  override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
-                      val card = LinearLayout(parent.context).apply {
-                          orientation = if (gridMode) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-                          setPadding(16, 16, 16, 16)
-                          layoutParams = ViewGroup.LayoutParams(
-                              ViewGroup.LayoutParams.MATCH_PARENT,
-                              ViewGroup.LayoutParams.WRAP_CONTENT
-                          )
-                      }
-                      val thumb = ImageView(parent.context).apply {
-                          setBackgroundColor(Color.DKGRAY)
-                          scaleType = ImageView.ScaleType.CENTER_CROP
-                          layoutParams = if (gridMode) {
-                              LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 240)
-                          } else {
-                              LinearLayout.LayoutParams(240, 140)
-                          }
-                      }
-                      val info = LinearLayout(parent.context).apply {
-                          orientation = LinearLayout.VERTICAL
-                          setPadding(16, 4, 8, 4)
-                          layoutParams = LinearLayout.LayoutParams(
-                              ViewGroup.LayoutParams.MATCH_PARENT,
-                              ViewGroup.LayoutParams.WRAP_CONTENT
-                          )
-                      }
-                      val title = TextView(parent.context).apply {
-                          setTextColor(Color.WHITE)
-                          textSize = 14f
-                          maxLines = 2
-                      }
-                      val meta = TextView(parent.context).apply {
-                          setTextColor(Color.parseColor("#9E9E9E"))
-                          textSize = 11f
-                      }
-                      val bar = ProgressBar(parent.context, null, android.R.attr.progressBarStyleHorizontal).apply {
-                          max = 100
-                      }
-                      info.addView(title); info.addView(meta); info.addView(bar)
-                      card.addView(thumb); card.addView(info)
-                      return VH(card, thumb, title, meta, bar)
-                  }
-
-                  override fun getItemCount() = currentItems.size
-
-                  override fun onBindViewHolder(holder: VH, position: Int) {
-                      val item = currentItems[position]
-                      val id = item.getString("id")
-                      val durMs = item.getLong("duration_ms")
-                      val posMs = item.getLong("last_position_ms")
-                      val mb = item.getLong("size_bytes") / (1024 * 1024)
-                      val h = item.getInt("height")
-                      val fav = if (item.getBoolean("favorite")) "★ " else ""
-                      val done = if (item.getBoolean("completed")) " ✓" else ""
-
-                      holder.title.text = "$fav${item.getString("title")}$done"
-                      holder.meta.text = "${formatMs(durMs)} • ${mb}MB • ${h}p • ${item.getString("folder_name")}"
-                      holder.progress.progress = if (durMs > 0) ((posMs * 100) / durMs).toInt().coerceIn(0, 100) else 0
-
-                      val cached = thumbCache.get(id)
-                      if (cached != null) {
-                          holder.thumb.setImageBitmap(cached)
-                      } else {
-                          holder.thumb.setImageBitmap(null)
-                          val uriStr = item.getString("uri")
-                          thumbExecutor.execute {
-                              val bmp = loadThumb(id.toLongOrNull() ?: 0L, Uri.parse(uriStr))
-                              if (bmp != null) {
-                                  thumbCache.put(id, bmp)
-                                  runOnUiThread { holder.thumb.setImageBitmap(bmp) }
-                              }
-                          }
-                      }
-
-                      holder.root.setOnClickListener { launchPlayer(position) }
-                      holder.root.setOnLongClickListener {
-                          showItemActions(item)
-                          true
-                      }
-                  }
-              }
-
-              private fun showItemActions(item: JSONObject) {
-                  val id = item.getString("id")
-                  val actions = arrayOf("Toggle Favorite", "Mark Completed", "Reset Progress")
-                  AlertDialog.Builder(this)
-                      .setTitle(item.getString("title"))
-                      .setItems(actions) { _, which ->
-                          when (which) {
-                              0 -> RustBridge.nativeToggleFavorite(id)
-                              1 -> RustBridge.nativeMarkCompleted(id, true)
-                              2 -> RustBridge.nativeMarkCompleted(id, false)
-                          }
-                          refreshList()
-                      }
-                      .show()
-              }
-
-              @Suppress("DEPRECATION")
-              private fun loadThumb(id: Long, uri: Uri): Bitmap? {
-                  return try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                          contentResolver.loadThumbnail(uri, Size(240, 140), null)
-                      } else {
-                          MediaStore.Video.Thumbnails.getThumbnail(
-                              contentResolver, id, MediaStore.Video.Thumbnails.MINI_KIND, null
-                          )
-                      }
-                  } catch (_: Throwable) {
-                      null
-                  }
-              }
-
-              private fun formatMs(ms: Long): String {
-                  val s = ms / 1000
-                  val h = s / 3600
-                  val m = (s % 3600) / 60
-                  val sec = s % 60
-                  return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%02d:%02d".format(m, sec)
-              }
-          }
-          EOF
-
-          cat <<'EOF' > android/app/src/main/java/com/zynk/rustplayer/PlayerActivity.kt
-          package com.zynk.rustplayer
-
+          import android.app.Activity
+          import android.app.AlertDialog
           import android.app.PictureInPictureParams
           import android.content.Context
           import android.content.pm.ActivityInfo
-          import android.graphics.Color
           import android.media.AudioManager
           import android.net.Uri
           import android.os.Build
@@ -2246,22 +1026,15 @@ jobs:
           import android.view.Gravity
           import android.view.MotionEvent
           import android.view.View
-          import android.view.ViewGroup
           import android.view.WindowInsets
           import android.view.WindowInsetsController
+          import android.widget.Button
           import android.widget.FrameLayout
           import android.widget.LinearLayout
-          import android.widget.SeekBar
           import android.widget.TextView
           import androidx.activity.result.contract.ActivityResultContracts
-          import androidx.annotation.OptIn
-          import androidx.appcompat.app.AlertDialog
-          import androidx.appcompat.app.AppCompatActivity
           import androidx.media3.common.MediaItem
-          import androidx.media3.common.PlaybackException
           import androidx.media3.common.PlaybackParameters
-          import androidx.media3.common.Player
-          import androidx.media3.common.util.UnstableApi
           import androidx.media3.exoplayer.ExoPlayer
           import androidx.media3.ui.AspectRatioFrameLayout
           import androidx.media3.ui.PlayerView
@@ -2273,365 +1046,130 @@ jobs:
           import org.videolan.libvlc.interfaces.IMedia
           import org.videolan.libvlc.util.VLCVideoLayout
 
-          @OptIn(UnstableApi::class)
-          class PlayerActivity : AppCompatActivity() {
-
-              private val items = ArrayList<JSONObject>()
-              private var currentIndex = 0
+          class MainActivity : Activity() {
+              private val handler = Handler(Looper.getMainLooper())
+              private var exoPlayer: ExoPlayer? = null
+              private var vlcPlayer: MediaPlayer? = null
+              private var libVlc: LibVLC? = null
+              private lateinit var root: FrameLayout
+              private lateinit var controlsOverlay: LinearLayout
+              private lateinit var hudTv: TextView
+              private lateinit var playPauseBtn: Button
+              private lateinit var decoderBtn: Button
+              private lateinit var aspectBtn: Button
+              private lateinit var exoView: PlayerView
+              private lateinit var vlcLayout: VLCVideoLayout
               private var activeEngine = "Media3ExoPlayer"
               private var activeDecoder = "Auto"
               private var activeAspect = "BestFit"
-              private var normalSpeed = 1.0f
+              private var currentIndex = 0
               private var currentZoom = 1.0f
-              private var isMuted = false
-              private var isNightMode = false
-              private var isMirrored = false
+              private var normalSpeed = 1.0f
+              private var controlsVisible = true
               private var isLocked = false
+              private var isMuted = false
+              private var isMirrored = false
               private var pointAMs: Long? = null
               private var pointBMs: Long? = null
-              private var sleepRemainingMs: Long = 0L
-
-              private var exoPlayer: ExoPlayer? = null
-              private var libVlc: LibVLC? = null
-              private var vlcPlayer: MediaPlayer? = null
-
-              private lateinit var rootFrame: FrameLayout
-              private lateinit var exoView: PlayerView
-              private lateinit var vlcLayout: VLCVideoLayout
-              private lateinit var nightOverlay: View
-              private lateinit var controlsOverlay: LinearLayout
-              private lateinit var titleTv: TextView
-              private lateinit var decoderBtn: TextView
-              private lateinit var hudTv: TextView
-              private lateinit var seekBar: SeekBar
-              private lateinit var timeTv: TextView
-              private lateinit var playPauseBtn: TextView
-              private lateinit var aspectBtn: TextView
-              private lateinit var lockBtn: TextView
-
-              private val handler = Handler(Looper.getMainLooper())
-              private var controlsVisible = true
-              private var isUserSeeking = false
+              private var sleepRemainingMs = 0L
               private var longPressRunnable: Runnable? = null
+              private var items = JSONArray()
 
-              private val subPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-                  if (uri != null) attachExternalSubtitle(uri)
-              }
-
-              private val tickRunnable = object : Runnable {
-                  override fun run() {
-                      val pos = getPositionMs()
-                      val dur = getDurationMs()
-                      if (!isUserSeeking && dur > 0) {
-                          seekBar.max = dur.toInt()
-                          seekBar.progress = pos.toInt().coerceIn(0, dur.toInt())
-                          timeTv.text = "${fmt(pos)} / ${fmt(dur)}"
-                      }
-                      val a = pointAMs
-                      val b = pointBMs
-                      if (a != null && b != null && b > a + 300 && pos >= b) {
-                          seekTo(a)
-                      }
-                      if (sleepRemainingMs > 0) {
-                          sleepRemainingMs -= 500
-                          if (sleepRemainingMs <= 0) {
-                              sleepRemainingMs = 0
-                              pausePlayback()
-                              showHud("Sleep timer finished")
-                          }
-                      }
-                      handler.postDelayed(this, 500)
+              private val openVideo = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                  uri?.let {
+                      contentResolver.takePersistableUriPermission(it, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      val obj = JSONObject().put("id", it.toString()).put("title", it.lastPathSegment ?: "Video").put("uri", it.toString())
+                      items = JSONArray().put(obj)
+                      currentIndex = 0
+                      loadMedia(0, restorePos = false)
                   }
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  val arr = JSONArray(intent.getStringExtra("items_json") ?: "[]")
-                  for (i in 0 until arr.length()) items.add(arr.getJSONObject(i))
-                  currentIndex = intent.getIntExtra("start_index", 0).coerceIn(0, (items.size - 1).coerceAtLeast(0))
-
-                  syncFromRustSession()
-                  buildUi()
-                  enterImmersive()
-                  if (items.isNotEmpty()) loadMedia(currentIndex, restorePos = true)
-                  handler.post(tickRunnable)
-              }
-
-              private fun syncFromRustSession() {
-                  val s = JSONObject(RustBridge.nativeGetSessionJson())
-                  activeEngine = s.optString("engine", "Media3ExoPlayer")
-                  activeDecoder = s.optString("decoder_mode", "Auto")
-                  activeAspect = s.optString("aspect_ratio", "BestFit")
-                  normalSpeed = s.optDouble("normal_speed", 1.0).toFloat()
-                  isLocked = s.optBoolean("locked", false)
-              }
-
-              private fun buildUi() {
-                  rootFrame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-
-                  exoView = PlayerView(this).apply { useController = false }
-                  vlcLayout = VLCVideoLayout(this).apply { visibility = View.GONE }
-                  nightOverlay = View(this).apply {
-                      setBackgroundColor(Color.parseColor("#66000000"))
-                      visibility = View.GONE
+                  root = FrameLayout(this)
+                  root.setBackgroundColor(0xFF000000.toInt())
+                  exoView = PlayerView(this).apply {
+                      useController = false
+                      resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                   }
-
-                  rootFrame.addView(exoView)
-                  rootFrame.addView(vlcLayout)
-                  rootFrame.addView(nightOverlay)
-
-                  val touchLayer = View(this).apply {
-                      setOnTouchListener { v, ev -> handlePlayerTouch(v, ev) }
-                  }
-                  rootFrame.addView(touchLayer)
-
-                  hudTv = TextView(this).apply {
-                      setTextColor(Color.WHITE)
-                      setBackgroundColor(Color.parseColor("#AA000000"))
-                      textSize = 18f
-                      setPadding(32, 18, 32, 18)
-                      visibility = View.GONE
-                      layoutParams = FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.WRAP_CONTENT,
-                          ViewGroup.LayoutParams.WRAP_CONTENT,
-                          Gravity.CENTER
-                      )
-                  }
-                  rootFrame.addView(hudTv)
-
+                  vlcLayout = VLCVideoLayout(this)
+                  root.addView(exoView, FrameLayout.LayoutParams(-1, -1))
+                  root.addView(vlcLayout, FrameLayout.LayoutParams(-1, -1))
                   controlsOverlay = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.parseColor("#66000000"))
-                      setPadding(24, 32, 24, 24)
+                      setPadding(24, 24, 24, 24)
+                      setBackgroundColor(0x66000000)
                   }
-
-                  val topBar = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
+                  val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+                  val openBtn = Button(this).apply { text = "Open video"; setOnClickListener { openVideo.launch(arrayOf("video/*")) } }
+                  decoderBtn = Button(this).apply { text = "Media3ExoPlayer/Auto"; setOnClickListener { showEngineDecoderDialog() } }
+                  top.addView(openBtn); top.addView(decoderBtn)
+                  val bottom = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+                  playPauseBtn = Button(this).apply { text = "Play"; setOnClickListener { togglePlayPause() } }
+                  val prev = Button(this).apply { text = "Previous"; setOnClickListener { moveQueue(-1) } }
+                  val next = Button(this).apply { text = "Next"; setOnClickListener { moveQueue(1) } }
+                  aspectBtn = Button(this).apply { text = "BestFit"; setOnClickListener { cycleAspectRatio() } }
+                  val speed = Button(this).apply { text = "Speed"; setOnClickListener { showSpeedDialog() } }
+                  val ab = Button(this).apply { text = "A-B"; setOnClickListener { showAbDialog() } }
+                  val bookmark = Button(this).apply { text = "Bookmark"; setOnClickListener { showBookmarkDialog() } }
+                  val sleep = Button(this).apply { text = "Sleep"; setOnClickListener { showSleepDialog() } }
+                  val lock = Button(this).apply { text = "Lock"; setOnClickListener { toggleLock() } }
+                  val mute = Button(this).apply { text = "Mute"; setOnClickListener { toggleMute() } }
+                  val rotate = Button(this).apply { text = "Rotate"; setOnClickListener { toggleOrientation() } }
+                  val pip = Button(this).apply { text = "PiP"; setOnClickListener { enterPip() } }
+                  bottom.addView(prev); bottom.addView(playPauseBtn); bottom.addView(next)
+                  bottom.addView(aspectBtn); bottom.addView(speed); bottom.addView(ab)
+                  bottom.addView(bookmark); bottom.addView(sleep); bottom.addView(lock)
+                  bottom.addView(mute); bottom.addView(rotate); bottom.addView(pip)
+                  controlsOverlay.addView(top); controlsOverlay.addView(bottom)
+                  root.addView(controlsOverlay, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+                  hudTv = TextView(this).apply {
+                      setTextColor(-1); textSize = 18f; gravity = Gravity.CENTER
+                      setBackgroundColor(0x99000000.toInt()); visibility = View.GONE
                   }
-                  val backBtn = mkBtn("Back") { finish() }
-                  titleTv = TextView(this).apply {
-                      setTextColor(Color.WHITE)
-                      textSize = 15f
-                      maxLines = 1
-                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                  }
-                  decoderBtn = mkBtn("$activeEngine/$activeDecoder") { showEngineDecoderDialog() }
-                  val subBtn = mkBtn("Sub") { subPicker.launch(arrayOf("*/*")) }
-                  val muteBtn = mkBtn("Mute") { toggleMute() }
-                  val rotBtn = mkBtn("Rot") { toggleOrientation() }
-
-                  topBar.addView(backBtn); topBar.addView(titleTv); topBar.addView(decoderBtn)
-                  topBar.addView(subBtn); topBar.addView(muteBtn); topBar.addView(rotBtn)
-                  controlsOverlay.addView(topBar)
-
-                  val spacer = View(this).apply {
-                      layoutParams = LinearLayout.LayoutParams(1, 0, 1f)
-                  }
-                  controlsOverlay.addView(spacer)
-
-                  val toolsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  toolsRow.addView(mkBtn("Speed") { showSpeedDialog() })
-                  toolsRow.addView(mkBtn("A-B") { showAbDialog() })
-                  toolsRow.addView(mkBtn("Bookmark") { showBookmarkDialog() })
-                  toolsRow.addView(mkBtn("Night") {
-                      isNightMode = !isNightMode
-                      nightOverlay.visibility = if (isNightMode) View.VISIBLE else View.GONE
-                  })
-                  toolsRow.addView(mkBtn("Mirror") {
-                      isMirrored = !isMirrored
-                      val sx = if (isMirrored) -currentZoom else currentZoom
-                      exoView.scaleX = sx; vlcLayout.scaleX = sx
-                  })
-                  toolsRow.addView(mkBtn("Sleep") { showSleepDialog() })
-                  toolsRow.addView(mkBtn("PiP") { enterPip() })
-                  controlsOverlay.addView(toolsRow)
-
-                  seekBar = SeekBar(this).apply {
-                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                          override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                              if (fromUser) timeTv.text = "${fmt(p.toLong())} / ${fmt(getDurationMs())}"
-                          }
-                          override fun onStartTrackingTouch(sb: SeekBar?) { isUserSeeking = true }
-                          override fun onStopTrackingTouch(sb: SeekBar?) {
-                              isUserSeeking = false
-                              sb?.let { seekTo(it.progress.toLong()) }
-                          }
-                      })
-                  }
-                  controlsOverlay.addView(seekBar)
-
-                  val bottomRow = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
-                  }
-                  timeTv = TextView(this).apply { setTextColor(Color.WHITE); textSize = 12f }
-                  val prevBtn = mkBtn("Prev") { moveQueue(-1) }
-                  playPauseBtn = mkBtn("Pause") { togglePlayPause() }
-                  val nextBtn = mkBtn("Next") { moveQueue(1) }
-                  aspectBtn = mkBtn(activeAspect) { cycleAspectRatio() }
-                  lockBtn = mkBtn("Lock") { toggleLock() }
-
-                  bottomRow.addView(timeTv)
-                  bottomRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
-                  bottomRow.addView(prevBtn); bottomRow.addView(playPauseBtn); bottomRow.addView(nextBtn)
-                  bottomRow.addView(aspectBtn); bottomRow.addView(lockBtn)
-                  controlsOverlay.addView(bottomRow)
-
-                  rootFrame.addView(controlsOverlay)
-                  setContentView(rootFrame)
-                  scheduleAutoHide()
-              }
-
-              private fun mkBtn(label: String, onClick: () -> Unit): TextView {
-                  return TextView(this).apply {
-                      text = label
-                      setTextColor(Color.WHITE)
-                      textSize = 12f
-                      setPadding(16, 12, 16, 12)
-                      setOnClickListener {
-                          scheduleAutoHide()
-                          onClick()
+                  root.addView(hudTv, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+                  root.setOnTouchListener { v, ev ->
+                      if (ev.action == MotionEvent.ACTION_UP && ev.eventTime - ev.downTime < 250) {
+                          toggleControls()
                       }
+                      true
                   }
+                  setContentView(root)
+                  enterImmersive()
               }
 
               private fun loadMedia(index: Int, restorePos: Boolean) {
-                  if (index !in items.indices) return
+                  val obj = items.optJSONObject(index) ?: return
                   currentIndex = index
-                  val item = items[index]
-                  val uri = Uri.parse(item.getString("uri"))
-                  val startPos = if (restorePos) item.optLong("last_position_ms", 0L) else 0L
-                  titleTv.text = item.getString("title")
-                  pointAMs = null; pointBMs = null
-
+                  val uri = Uri.parse(obj.getString("uri"))
                   releaseEngines()
+                  exoPlayer = ExoPlayer.Builder(this).build().also { player ->
+                      exoView.player = player
+                      player.setMediaItem(MediaItem.fromUri(uri))
+                      player.prepare()
+                      player.playWhenReady = true
+                  }
                   if (activeEngine == "LibVlc") {
-                      exoView.visibility = View.GONE
-                      vlcLayout.visibility = View.VISIBLE
-                      startLibVlc(uri, startPos, true)
-                  } else {
-                      vlcLayout.visibility = View.GONE
-                      exoView.visibility = View.VISIBLE
-                      startExo(uri, startPos, true)
-                  }
-                  applyAspectRatioToView()
-              }
-
-              private fun startExo(uri: Uri, startPosMs: Long, playWhenReady: Boolean) {
-                  val player = ExoPlayer.Builder(this).build().also { exoPlayer = it }
-                  exoView.player = player
-                  player.setMediaItem(MediaItem.fromUri(uri))
-                  player.playbackParameters = PlaybackParameters(normalSpeed)
-                  player.volume = if (isMuted) 0f else 1f
-                  player.addListener(object : Player.Listener {
-                      override fun onPlayerError(error: PlaybackException) {
-                          val fb = JSONObject(RustBridge.nativeReportPlaybackError())
-                          if (fb.optBoolean("recoverable", false)) {
-                              val pos = getPositionMs()
-                              activeEngine = fb.getString("new_engine")
-                              activeDecoder = fb.getString("new_decoder")
-                              decoderBtn.text = "$activeEngine/$activeDecoder"
-                              showHud(fb.optString("reason", "Switched engine"))
-                              switchEnginePreservingState(pos, true)
-                          } else {
-                              showHud(fb.optString("reason", "Playback failed"))
-                          }
-                      }
-                      override fun onPlaybackStateChanged(state: Int) {
-                          if (state == Player.STATE_ENDED) moveQueue(1, autoAdvance = true)
-                      }
-                  })
-                  player.prepare()
-                  if (startPosMs > 0) player.seekTo(startPosMs)
-                  player.playWhenReady = playWhenReady
-              }
-
-              private fun startLibVlc(uri: Uri, startPosMs: Long, playWhenReady: Boolean) {
-                  val opts = arrayListOf("--no-drop-late-frames", "--no-skip-frames")
-                  val vlc = LibVLC(this, opts).also { libVlc = it }
-                  val mp = MediaPlayer(vlc).also { vlcPlayer = it }
-                  mp.attachViews(vlcLayout, null, true, false)
-
-                  val media = Media(vlc, uri)
-                  when (activeDecoder) {
-                      "Sw" -> media.setHWDecoderEnabled(false, false)
-                      "HwPlus" -> media.setHWDecoderEnabled(true, true)
-                      else -> media.setHWDecoderEnabled(true, false)
-                  }
-                  mp.setMedia(media)
-                  media.release()
-
-                  mp.setRate(normalSpeed)
-                  mp.setVolume(if (isMuted) 0 else 100)
-                  mp.setEventListener { ev ->
-                      if (ev.type == MediaPlayer.Event.EncounteredError) {
-                          runOnUiThread {
-                              val fb = JSONObject(RustBridge.nativeReportPlaybackError())
-                              if (fb.optBoolean("recoverable", false)) {
-                                  val pos = getPositionMs()
-                                  activeEngine = fb.getString("new_engine")
-                                  activeDecoder = fb.getString("new_decoder")
-                                  decoderBtn.text = "$activeEngine/$activeDecoder"
-                                  switchEnginePreservingState(pos, true)
-                              }
-                          }
-                      } else if (ev.type == MediaPlayer.Event.EndReached) {
-                          runOnUiThread { moveQueue(1, autoAdvance = true) }
+                      libVlc = LibVLC(this, arrayListOf("--no-drop-late-frames", "--no-skip-frames"))
+                      vlcPlayer = MediaPlayer(libVlc).also { player ->
+                          player.attachViews(vlcLayout, null, false, false)
+                          val media = Media(libVlc, uri)
+                          player.media = media
+                          media.release()
+                          player.play()
                       }
                   }
-                  if (playWhenReady) mp.play()
-                  if (startPosMs > 0) mp.setTime(startPosMs)
+                  controlsVisible = true
+                  controlsOverlay.visibility = View.VISIBLE
+                  scheduleAutoHide()
               }
 
-              private fun switchEnginePreservingState(posMs: Long, playing: Boolean) {
-                  val uri = Uri.parse(items[currentIndex].getString("uri"))
-                  releaseEngines()
-                  if (activeEngine == "LibVlc") {
-                      exoView.visibility = View.GONE
-                      vlcLayout.visibility = View.VISIBLE
-                      startLibVlc(uri, posMs, playing)
-                  } else {
-                      vlcLayout.visibility = View.GONE
-                      exoView.visibility = View.VISIBLE
-                      startExo(uri, posMs, playing)
-                  }
-                  applyAspectRatioToView()
-              }
-
-              private fun handlePlayerTouch(v: View, ev: MotionEvent): Boolean {
-                  val actionCode = when (ev.actionMasked) {
-                      MotionEvent.ACTION_DOWN -> 0
-                      MotionEvent.ACTION_MOVE -> 1
-                      MotionEvent.ACTION_UP -> 2
-                      MotionEvent.ACTION_CANCEL -> 3
-                      MotionEvent.ACTION_POINTER_DOWN -> 5
-                      MotionEvent.ACTION_POINTER_UP -> 6
-                      else -> -1
-                  }
-                  if (actionCode == 0) {
-                      longPressRunnable?.let { handler.removeCallbacks(it) }
-                      longPressRunnable = Runnable {
-                          dispatchTouchToRust(99, 1, ev.x, ev.y, 0f, 0f, v.width.toFloat(), v.height.toFloat())
-                      }.also { handler.postDelayed(it, 450) }
-                  } else if (actionCode == 2 || actionCode == 3 || actionCode == 5 ||
-                      (actionCode == 1 && kotlin.math.abs(ev.x - (ev.historicalSize.let { ev.x })) > 18f)
-                  ) {
-                      longPressRunnable?.let { handler.removeCallbacks(it) }
-                  }
-                  if (actionCode == 1 || actionCode == 2 || actionCode == 3) {
-                      if (ev.pointerCount == 1 && actionCode == 1) {
-                          // cancel pending long-press if moved significantly
-                      }
-                  }
-
-                  val p2x = if (ev.pointerCount > 1) ev.getX(1) else 0f
-                  val p2y = if (ev.pointerCount > 1) ev.getY(1) else 0f
-                  dispatchTouchToRust(
-                      actionCode, ev.pointerCount, ev.x, ev.y, p2x, p2y,
-                      v.width.toFloat(), v.height.toFloat()
-                  )
-                  return true
+              private fun switchEnginePreservingState(pos: Long, playing: Boolean) {
+                  val idx = currentIndex
+                  loadMedia(idx, restorePos = false)
+                  seekTo(pos)
+                  if (!playing) pausePlayback()
               }
 
               private fun dispatchTouchToRust(
@@ -2762,7 +1300,7 @@ jobs:
               }
 
               private fun showBookmarkDialog() {
-                  val id = items.getOrNull(currentIndex)?.optString("id") ?: return
+                  val id = items.optJSONObject(currentIndex)?.optString("id") ?: return
                   val raw = JSONArray(RustBridge.nativeGetBookmarks(id))
                   val labels = ArrayList<String>()
                   labels.add("+ Add Bookmark at ${fmt(getPositionMs())}")
@@ -2804,7 +1342,7 @@ jobs:
                   } else {
                       val pos = getPositionMs()
                       val playing = isPlaying()
-                      val mediaUri = Uri.parse(items[currentIndex].getString("uri"))
+                      val mediaUri = Uri.parse(items.getJSONObject(currentIndex).getString("uri"))
                       val subConfig = MediaItem.SubtitleConfiguration.Builder(uri)
                           .setSelectionFlags(androidx.media3.common.C.SELECTION_FLAG_DEFAULT)
                           .build()
@@ -2887,8 +1425,8 @@ jobs:
                   saveCurrentProgress()
                   val nextId = RustBridge.nativeQueueMove(dir, autoAdvance)
                   if (nextId.isNotEmpty()) {
-                      val idx = items.indexOfFirst { it.getString("id") == nextId }
-                      if (idx >= 0) loadMedia(idx, restorePos = false)
+                      val idx = (0 until items.length()).firstOrNull { items.optJSONObject(it)?.optString("id") == nextId }
+                      if (idx != null) loadMedia(idx, restorePos = false)
                   }
               }
 
@@ -2943,17 +1481,17 @@ jobs:
               }
 
               private fun getPositionMs(): Long =
-                  if (activeEngine == "LibVlc") (vlcPlayer?.getTime() ?: 0L).coerceAtLeast(0L)
+                  if (activeEngine == "LibVlc") (vlcPlayer?.time ?: 0L).coerceAtLeast(0L)
                   else (exoPlayer?.currentPosition ?: 0L).coerceAtLeast(0L)
 
               private fun getDurationMs(): Long =
-                  if (activeEngine == "LibVlc") (vlcPlayer?.getLength() ?: 0L).coerceAtLeast(0L)
+                  if (activeEngine == "LibVlc") (vlcPlayer?.length ?: 0L).coerceAtLeast(0L)
                   else (exoPlayer?.duration ?: 0L).coerceAtLeast(0L)
 
               private fun saveCurrentProgress() {
-                  val item = items.getOrNull(currentIndex) ?: return
+                  val item = items.optJSONObject(currentIndex) ?: return
                   RustBridge.nativeSaveProgress(
-                      item.getString("id"),
+                      item.optString("id"),
                       getPositionMs(),
                       getDurationMs(),
                       System.currentTimeMillis() / 1000L
