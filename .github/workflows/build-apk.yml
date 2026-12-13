@@ -1,0 +1,401 @@
+name: Build Rust Android APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: "26.3.11579264"
+  ANDROID_COMPILE_SDK: "34"
+  ANDROID_BUILD_TOOLS: "34.0.0"
+
+jobs:
+  build:
+    name: Generate Phase 1 & Build APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK & NDK components
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platforms;android-${{ env.ANDROID_COMPILE_SDK }}" \
+            "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" \
+            "ndk;${{ env.NDK_VERSION }}"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Install Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install cargo-ndk
+        run: |
+          if ! command -v cargo-ndk >/dev/null 2>&1; then
+            cargo install cargo-ndk --locked
+          fi
+
+      - name: Generate Phase 1 Rust & Android project files
+        run: |
+          mkdir -p src/app src/player src/engine src/gestures src/media src/audio src/subtitles src/library src/storage src/android src/settings
+          mkdir -p android/app/src/main/java/com/zynk/rustplayer android/app/src/main/jniLibs
+
+          cat <<'EOF' > Cargo.toml
+          [package]
+          name = "rust_player"
+          version = "0.1.0"
+          edition = "2021"
+
+          [lib]
+          name = "rust_player"
+          crate-type = ["cdylib", "rlib"]
+
+          [dependencies]
+          jni = "0.21"
+          serde = { version = "1.0", features = ["derive"] }
+          serde_json = "1.0"
+          thiserror = "1.0"
+          parking_lot = "0.12"
+          EOF
+
+          cat <<'EOF' > src/lib.rs
+          pub mod android;
+          pub mod app;
+          pub mod audio;
+          pub mod engine;
+          pub mod gestures;
+          pub mod library;
+          pub mod media;
+          pub mod player;
+          pub mod settings;
+          pub mod storage;
+          pub mod subtitles;
+          EOF
+
+          cat <<'EOF' > src/app/mod.rs
+          use serde::Serialize;
+
+          use crate::engine::{AspectRatioMode, DecoderMode};
+
+          #[derive(Serialize)]
+          pub struct CoreInfo {
+              pub app_name: &'static str,
+              pub architecture: &'static str,
+              pub supported_decoders: Vec<DecoderMode>,
+              pub supported_aspect_ratios: Vec<AspectRatioMode>,
+          }
+
+          pub fn core_info_json() -> String {
+              let info = CoreInfo {
+                  app_name: "Rust Video Player",
+                  architecture: "Rust Core + JNI + Android Media3/LibVLC",
+                  supported_decoders: vec![
+                      DecoderMode::Auto,
+                      DecoderMode::Hw,
+                      DecoderMode::HwPlus,
+                      DecoderMode::Sw,
+                  ],
+                  supported_aspect_ratios: vec![
+                      AspectRatioMode::BestFit,
+                      AspectRatioMode::Ratio16x9,
+                      AspectRatioMode::Ratio4x3,
+                      AspectRatioMode::Ratio1x1,
+                      AspectRatioMode::Ratio21x9,
+                      AspectRatioMode::Ratio18x9,
+                      AspectRatioMode::Crop,
+                      AspectRatioMode::Stretch,
+                  ],
+              };
+              serde_json::to_string_pretty(&info).unwrap_or_else(|_| "{}".to_string())
+          }
+
+          #[cfg(test)]
+          mod tests {
+              use super::*;
+
+              #[test]
+              fn core_info_serializes_cleanly() {
+                  let json = core_info_json();
+                  assert!(json.contains("Rust Video Player"));
+                  assert!(json.contains("BestFit"));
+              }
+          }
+          EOF
+
+          cat <<'EOF' > src/engine/mod.rs
+          use serde::{Deserialize, Serialize};
+
+          #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+          pub enum DecoderMode {
+              Auto,
+              Hw,
+              HwPlus,
+              Sw,
+          }
+
+          #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+          pub enum AspectRatioMode {
+              BestFit,
+              Ratio16x9,
+              Ratio4x3,
+              Ratio1x1,
+              Ratio21x9,
+              Ratio18x9,
+              Crop,
+              Stretch,
+          }
+
+          #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+          pub enum EngineKind {
+              Media3ExoPlayer,
+              LibVlc,
+          }
+
+          pub trait PlaybackEngine: Send + Sync {
+              fn kind(&self) -> EngineKind;
+              fn play(&mut self) -> Result<(), String>;
+              fn pause(&mut self) -> Result<(), String>;
+              fn seek_to_ms(&mut self, position_ms: u64) -> Result<(), String>;
+              fn set_speed(&mut self, speed: f32) -> Result<(), String>;
+              fn set_decoder_mode(&mut self, mode: DecoderMode) -> Result<(), String>;
+          }
+          EOF
+
+          cat <<'EOF' > src/android/mod.rs
+          use jni::objects::JClass;
+          use jni::sys::jstring;
+          use jni::JNIEnv;
+
+          #[no_mangle]
+          pub extern "system" fn Java_com_zynk_rustplayer_RustBridge_nativeGetCoreInfo<'local>(
+              env: JNIEnv<'local>,
+              _class: JClass<'local>,
+          ) -> jstring {
+              let json = crate::app::core_info_json();
+              match env.new_string(json) {
+                  Ok(s) => s.into_raw(),
+                  Err(_) => std::ptr::null_mut(),
+              }
+          }
+          EOF
+
+          for mod_dir in player gestures media audio subtitles library storage settings; do
+            cat <<'EOF' > "src/${mod_dir}/mod.rs"
+          // Module placeholder for Phase 2+ implementation.
+          EOF
+          done
+
+          cat <<'EOF' > android/settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "RustVideoPlayer"
+          include(":app")
+          EOF
+
+          cat <<'EOF' > android/build.gradle
+          plugins {
+              id 'com.android.application' version '8.5.0' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat <<'EOF' > android/gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat <<'EOF' > android/app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.zynk.rustplayer'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.zynk.rustplayer"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "0.1.0"
+
+                  ndk {
+                      abiFilters 'arm64-v8a', 'armeabi-v7a'
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'com.google.android.material:material:1.12.0'
+              implementation 'androidx.media3:media3-exoplayer:1.4.0'
+              implementation 'androidx.media3:media3-ui:1.4.0'
+              implementation 'androidx.media3:media3-session:1.4.0'
+          }
+          EOF
+
+          cat <<'EOF' > android/app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+              <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Rust Video Player"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.Material3.DayNight.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat <<'EOF' > android/app/src/main/java/com/zynk/rustplayer/RustBridge.kt
+          package com.zynk.rustplayer
+
+          object RustBridge {
+              init {
+                  System.loadLibrary("rust_player")
+              }
+
+              external fun nativeGetCoreInfo(): String
+          }
+          EOF
+
+          cat <<'EOF' > android/app/src/main/java/com/zynk/rustplayer/MainActivity.kt
+          package com.zynk.rustplayer
+
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import androidx.appcompat.app.AppCompatActivity
+
+          class MainActivity : AppCompatActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val infoText = try {
+                      RustBridge.nativeGetCoreInfo()
+                  } catch (t: Throwable) {
+                      "JNI Error: ${t.message}"
+                  }
+
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.BLACK)
+                      setPadding(48, 64, 48, 48)
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "Rust Player — Phase 1 Connected"
+                      setTextColor(Color.WHITE)
+                      textSize = 20f
+                  }
+
+                  val body = TextView(this).apply {
+                      text = infoText
+                      setTextColor(Color.parseColor("#B0BEC5"))
+                      textSize = 14f
+                      setPadding(0, 32, 0, 0)
+                  }
+
+                  layout.addView(title)
+                  layout.addView(body)
+
+                  val scroll = ScrollView(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                      addView(layout)
+                  }
+
+                  setContentView(scroll)
+              }
+          }
+          EOF
+
+      - name: Run Rust unit tests
+        run: cargo test --lib
+
+      - name: Compile Rust native libraries for Android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -p 24 \
+            -o android/app/src/main/jniLibs \
+            build --release
+
+      - name: Build Debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
