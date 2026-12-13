@@ -854,7 +854,8 @@ jobs:
                                   GestureResult::HorizontalSeekCommit { target_ms: target }
                               }
                               DragMode::Pending => {
-                                  let is_double = now_ms.saturating_sub(self.last_tap_time_ms) <= 280
+                                  let is_double = self.last_tap_time_ms != 0
+                                      && now_ms.saturating_sub(self.last_tap_time_ms) <= 280
                                       && (x - self.last_tap_x).abs() < safe_w * 0.25;
 
                                   if is_double {
