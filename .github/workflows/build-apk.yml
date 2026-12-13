@@ -2316,6 +2316,7 @@ jobs:
               private var controlsVisible = true
               private var isUserSeeking = false
               private var longPressRunnable: Runnable? = null
+              private var touchDownX = 0f
 
               private val subPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                   if (uri != null) attachExternalSubtitle(uri)
@@ -2614,11 +2615,14 @@ jobs:
                   }
                   if (actionCode == 0) {
                       longPressRunnable?.let { handler.removeCallbacks(it) }
+                      val downX = ev.x
+                      val downY = ev.y
+                      touchDownX = downX
                       longPressRunnable = Runnable {
-                          dispatchTouchToRust(99, 1, ev.x, ev.y, 0f, 0f, v.width.toFloat(), v.height.toFloat())
+                          dispatchTouchToRust(99, 1, downX, downY, 0f, 0f, v.width.toFloat(), v.height.toFloat())
                       }.also { handler.postDelayed(it, 450) }
                   } else if (actionCode == 2 || actionCode == 3 || actionCode == 5 ||
-                      (actionCode == 1 && kotlin.math.abs(ev.x - (ev.historicalSize.let { ev.x })) > 18f)
+                      (actionCode == 1 && kotlin.math.abs(ev.x - touchDownX) > 18f)
                   ) {
                       longPressRunnable?.let { handler.removeCallbacks(it) }
                   }
